@@ -15,8 +15,8 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
+# No permissions block: a called workflow's own block would cap the token
+# below what the caller grants (release.yml gives packages: write).
 
 jobs:
   build:
