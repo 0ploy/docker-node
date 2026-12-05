@@ -305,9 +305,23 @@ def validate():
             if not re.fullmatch(r"[a-z0-9][a-z0-9._+-]*-\d[^-\s]*-r\d+", e):
                 raise SystemExit(f"locks/{v}.txt: {e} is not a package-version")
         image_version(v)
+    readme_examples()
     extra = set(os.listdir(LOCKS)) - {v + ".txt" for v in VERSIONS}
     if extra:
         raise SystemExit(f"locks/: no version for {', '.join(sorted(extra))}")
+
+
+def readme_examples():
+    """The README's examples (image references and the tag table) show the
+    newest version, so adding a version means updating them."""
+    latest = VERSIONS[-1]
+    with open(os.path.join(ROOT, "README.md")) as f:
+        text = f.read()
+    tags = re.findall(r"ghcr\.io/0ploy/" + NAME + r":([0-9][^\s`]*)", text)
+    tags += re.findall(r"^\| `([0-9][^`]*)` \|", text, re.M)
+    stale = sorted({t for t in tags if t != latest and not t.startswith(latest + ".")})
+    if stale:
+        raise SystemExit(f"README.md: examples use {', '.join(stale)}; show {latest}, the newest version")
 
 
 def verify_change(base_path):

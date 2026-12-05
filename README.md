@@ -5,16 +5,16 @@ the Docker-based local development environment: small, with what most
 projects need, and nothing to build yourself.
 
 ```
-ghcr.io/0ploy/node:24
+ghcr.io/0ploy/node:26
 ```
 
 All tags: [ghcr.io/0ploy/node](https://github.com/orgs/0ploy/packages/container/package/node)
 
 | Tag | Points to |
 |---|---|
-| `24` | the newest build of Node.js 24 |
-| `24.22.3` | the newest build of Node.js 24.22.3 |
-| `24.22.3-1` | one build; never changes |
+| `26` | the newest build of Node.js 26 |
+| `26.13.1` | the newest build of Node.js 26.13.1 |
+| `26.13.1-1` | one build; never changes |
 
 Versions: 24 (LTS) and 26. Architectures: amd64, arm64.
 
@@ -41,7 +41,7 @@ cwd = "/app"
 # .zdev/config.yaml
 services:
   app:
-    image: ghcr.io/0ploy/node:24
+    image: ghcr.io/0ploy/node:26
     volumes:
       - ${PROJECTPATH}:/app
       - ${PROJECTPATH}/.zdev/zpinit:/etc/zpinit
@@ -49,7 +49,7 @@ services:
       port: 3000
 ```
 
-With a command (`docker run ghcr.io/0ploy/node:24 node -v`) zpinit runs that
+With a command (`docker run ghcr.io/0ploy/node:26 node -v`) zpinit runs that
 instead.
 
 ## Updates
@@ -58,7 +58,7 @@ The images are rebuilt when Alpine, its packages, pnpm or zpinit release an
 update. Every build has a provenance attestation:
 
 ```
-gh attestation verify oci://ghcr.io/0ploy/node:24 --repo 0ploy/docker-node
+gh attestation verify oci://ghcr.io/0ploy/node:26 --repo 0ploy/docker-node
 ```
 
 ## License
