@@ -1,0 +1,47 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Self-hosted from .github/workflows/renovate.yml. Only the workflows' actions and runners; pins.env and locks/ are scripts/images.py's.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "enabledManagers": [
+    "github-actions",
+    "custom.regex"
+  ],
+  "timezone": "Europe/Berlin",
+  "labels": [
+    "dependencies"
+  ],
+  "minimumReleaseAge": "3 days",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The build matrix's runners (- ubuntu-26.04 / - ubuntu-26.04-arm), which the github-actions manager doesn't see",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/build\\.yml$/"
+      ],
+      "matchStrings": [
+        "- (?<depName>ubuntu)-(?<currentValue>\\d+\\.\\d+)"
+      ],
+      "datasourceTemplate": "github-runners"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Action updates change workflows: a code owner reviews them",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Runner updates change workflows: a code owner reviews them, all runners in one pull request",
+      "matchDatasources": [
+        "github-runners"
+      ],
+      "groupName": "GitHub runners",
+      "automerge": false
+    }
+  ]
+}

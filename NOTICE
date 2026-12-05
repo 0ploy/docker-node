@@ -1,0 +1,16 @@
+The files in this repository are under the MIT License (LICENSE). The images
+built from them contain third-party software under its own licenses:
+
+- Alpine Linux packages, among them Node.js and npm (MIT and the licenses of
+  their bundled dependencies), ICU (Unicode-3.0), bash and git (GPL-2.0 or
+  later / GPL-2.0-only), curl (curl license), busybox (GPL-2.0-only) and
+  musl (MIT). Each package's license is recorded in the image
+  (apk info --license <package>) and in its build recipe in Alpine's aports
+  repository, https://gitlab.alpinelinux.org/alpine/aports, which also says
+  where its source comes from. Alpine keeps the source archives it builds
+  from at https://distfiles.alpinelinux.org/.
+- pnpm (MIT), https://github.com/pnpm/pnpm
+- zpinit (MIT), https://github.com/0ploy/zpinit
+
+The exact package versions of each image are in locks/<version>.txt at the
+git tag of its build.

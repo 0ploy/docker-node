@@ -1,0 +1,55 @@
+name: CI
+
+# Every pull request builds and tests every version. "ci-ok" is the check the
+# main branch requires.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    outputs:
+      versions: ${{ steps.versions.outputs.versions }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Pins, locks and scripts
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/images.py validate
+          sh -n scripts/*.sh
+          python3 -m py_compile scripts/images.py
+          if [ -n "$BASE" ]; then
+            git show "$BASE:pins.env" > base-pins.env
+            python3 scripts/images.py verify-change base-pins.env
+          fi
+      - id: versions
+        run: echo "versions=$(python3 scripts/images.py versions)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/build.yml
+    with:
+      versions: ${{ needs.validate.outputs.versions }}
+
+  ci-ok:
+    if: always()
+    needs: [validate, build]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: All jobs passed
+        run: |
+          test "${{ needs.validate.result }}" = success
+          test "${{ needs.build.result }}" = success

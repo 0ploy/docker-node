@@ -1,0 +1,56 @@
+name: Upstream
+
+# Looks for upstream updates (Alpine image and packages, pnpm, zpinit)
+# and proposes them as one pull request. The app's key is an environment
+# secret that only main can use.
+
+on:
+  schedule:
+    - cron: '37 * * * *'
+  workflow_dispatch:
+    inputs:
+      skip_cooldown:
+        description: Propose updates younger than the cooldown too
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    environment: automation
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RENOVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.token.outputs.token }}
+
+      - name: Find upstream updates
+        env:
+          SKIP_COOLDOWN: ${{ inputs.skip_cooldown }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -- check
+          [ "${SKIP_COOLDOWN:-false}" = true ] && set -- "$@" --cooldown-days 0
+          python3 scripts/images.py "$@" > proposal.json
+          cat proposal.json
+
+      - name: Propose
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          SLUG: ${{ steps.token.outputs.app-slug }}
+        run: |
+          id=$(gh api "/users/${SLUG}[bot]" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
+          scripts/propose.sh proposal.json

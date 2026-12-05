@@ -1,0 +1,5 @@
+# pins.env and locks/ are checked by CI (scripts/images.py verify-change and
+# the build's lock check) instead, so upstream updates can merge by themselves.
+*           @ThomasLohner
+/pins.env
+/locks/

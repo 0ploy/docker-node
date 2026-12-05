@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Upstream tracking and release planning for the images.
+
+  check [--cooldown-days N]   update pins.env and locks/ to what upstream has
+                              now, past each cooldown; print the proposal as
+                              JSON ({} when there is nothing to propose)
+  validate                    pins.env and locks/ are well-formed
+  verify-change <base pins>   every pin that differs from <base pins> is an
+                              upgrade that exists upstream as pinned
+  inputs <version>            hash of everything the image is built from
+  plan                        JSON list of the versions to release: those
+                              whose inputs differ from their latest tag's
+  versions                    JSON list of all versions
+  name                        the image's name in the registry
+
+pins.env holds the images and files every version is built from, locks/
+the Alpine packages each version installs. Alpine's repositories keep only
+the newest build of a package, so a lock can't select versions: it records
+what the build installs, the build refuses anything else, and a change
+reaches the images only through a pull request that changes the lock.
+"""
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PINS = os.path.join(ROOT, "pins.env")
+LOCKS = os.path.join(ROOT, "locks")
+
+VERSIONS = ["24", "26"]
+NAME = "node"
+# The package whose version names the image (nodejs-24.22.3-r0 → 24.22.3);
+# the Dockerfile installs the same.
+PACKAGES = {"24": "nodejs", "26": "nodejs-current"}
+MAIN_PACKAGE = PACKAGES.get
+
+# Days a release must be public before it is proposed. Alpine's packages are
+# built and signed by Alpine from its reviewed aports; one day lets a broken
+# build be pulled and gives the other architecture's builder time.
+COOLDOWN_DAYS = {"alpine": 3, "pnpm": 3, "packages": 1, "zpinit": 0}
+
+PIN_SHAPES = {
+    "ALPINE_IMAGE": r"alpine:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
+    "ZPINIT_IMAGE": r"ghcr\.io/0ploy/zpinit:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
+    "PNPM_VERSION": r"\d+\.\d+\.\d+",
+    "PNPM_INTEGRITY": r"sha512-[A-Za-z0-9+/]{86}==",
+}
+
+UA = {"User-Agent": "docker-images-upstream-check"}
+
+
+def log(*a):
+    print(*a, file=sys.stderr)
+
+
+def get(url, attempts=4, headers=None):
+    """GET with retries: runners and registries have short network hiccups."""
+    h = dict(UA, **(headers or {}))
+    for i in range(attempts):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60) as r:
+                return r.read()
+        except (OSError, urllib.error.URLError) as e:
+            if i == attempts - 1:
+                raise SystemExit(f"{url}: {e}")
+            log(f"{url}: {e}, retrying")
+            time.sleep(5 * (i + 1))
+
+
+def github(path):
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return json.loads(get("https://api.github.com" + path, headers=headers))
+
+
+def vtuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def parse_time(s):
+    """2026-11-08T14:24:43.040363Z → aware datetime (Python 3.9's
+    fromisoformat takes neither Z nor fractions of other lengths)."""
+    return datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", s).replace("Z", "+00:00"))
+
+
+def age_days(when):
+    return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds() / 86400
+
+
+# pins.env
+
+def read_pins(path=PINS):
+    pins = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                k, _, v = line.partition("=")
+                pins[k] = v
+    return pins
+
+
+def write_pins(pins):
+    with open(PINS) as f:
+        lines = f.read().splitlines()
+    out = []
+    for line in lines:
+        k = line.partition("=")[0]
+        out.append(f"{k}={pins[k]}" if not line.startswith("#") and k in pins else line)
+    with open(PINS, "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def split_image(ref):
+    """repo, tag, digest of repo:tag@sha256:..."""
+    name, _, digest = ref.partition("@")
+    repo, _, tag = name.rpartition(":")
+    return repo, tag, digest
+
+
+def image_digest(ref):
+    """The registry's digest for ref, from the manifest's own bytes."""
+    for i in range(4):
+        r = subprocess.run(["docker", "buildx", "imagetools", "inspect", "--raw", ref], capture_output=True)
+        if r.returncode == 0:
+            return "sha256:" + hashlib.sha256(r.stdout).hexdigest()
+        log(f"{ref}: {r.stderr.decode().strip()}, retrying")
+        time.sleep(5 * (i + 1))
+    raise SystemExit(f"{ref}: not found")
+
+
+# upstream sources
+
+def alpine_latest(series):
+    """(version, pushed) of the newest x.y.z tag of the series on Docker Hub."""
+    data = json.loads(get(f"https://hub.docker.com/v2/repositories/library/alpine/tags?page_size=100&name={series}."))
+    tags = [(t["name"], t["tag_last_pushed"]) for t in data["results"]
+            if re.fullmatch(re.escape(series) + r"\.\d+", t["name"])]
+    if not tags:
+        raise SystemExit(f"no alpine {series}.x tags")
+    name, pushed = max(tags, key=lambda t: vtuple(t[0]))
+    return name, parse_time(pushed)
+
+
+def zpinit_latest():
+    r = github("/repos/0ploy/zpinit/releases/latest")
+    return r["tag_name"].lstrip("v"), parse_time(r["published_at"])
+
+
+def pnpm_release(version="latest"):
+    """(version, published, integrity) of a pnpm release on the npm registry."""
+    meta = json.loads(get("https://registry.npmjs.org/pnpm"))
+    v = meta["dist-tags"]["latest"] if version == "latest" else version
+    if v not in meta["versions"]:
+        raise SystemExit(f"pnpm {v}: not on the registry")
+    return v, parse_time(meta["time"][v]), meta["versions"][v]["dist"]["integrity"]
+
+
+# locks
+
+def lock_path(version):
+    return os.path.join(LOCKS, version + ".txt")
+
+
+def read_lock(version):
+    try:
+        with open(lock_path(version)) as f:
+            return f.read().split()
+    except FileNotFoundError:
+        return []
+
+
+def resolve(version):
+    """{package-version: build time} the image installs today, built with
+    the current pins.env on this machine's architecture."""
+    tag = f"resolve-{NAME}:{version}"
+    subprocess.run([os.path.join(ROOT, "scripts", "build.sh"), version, "--resolve", tag], check=True)
+    db = subprocess.run(["docker", "run", "--rm", "--entrypoint", "cat", tag, "/lib/apk/db/installed"],
+                        capture_output=True, text=True, check=True).stdout
+    subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+    found = {}
+    for block in db.split("\n\n"):
+        f = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
+        if "P" in f:
+            found[f"{f['P']}-{f['V']}"] = datetime.datetime.fromtimestamp(int(f["t"]), datetime.timezone.utc)
+    return found
+
+
+def package_name(entry):
+    """libcurl-8.23.0-r0 → libcurl"""
+    return re.sub(r"-\d[^-]*-r\d+$", "", entry)
+
+
+def image_version(version, lock=None):
+    main = MAIN_PACKAGE(version)
+    for e in lock if lock is not None else read_lock(version):
+        if package_name(e) == main:
+            return re.match(r".*-(\d+\.\d+\.\d+)[^-]*-r\d+$", e).group(1)
+    raise SystemExit(f"no {main} in locks/{version}.txt")
+
+
+def lock_diff(old, new):
+    o = {package_name(e): e for e in old}
+    n = {package_name(e): e for e in new}
+    lines = []
+    for p in sorted(set(o) | set(n)):
+        if o.get(p) != n.get(p):
+            a = o[p][len(p) + 1:] if p in o else "(new)"
+            b = n[p][len(p) + 1:] if p in n else "(removed)"
+            lines.append(f"{p} {a} → {b}")
+    return lines
+
+
+# commands
+
+def check(cooldown_override=None):
+    def cooldown(kind):
+        return COOLDOWN_DAYS[kind] if cooldown_override is None else cooldown_override
+
+    pins = read_pins()
+    new = dict(pins)
+    changes, review = [], False
+
+    repo, tag, digest = split_image(pins["ALPINE_IMAGE"])
+    series = ".".join(tag.split(".")[:2])
+    latest, pushed = alpine_latest(series)
+    d = image_digest(f"alpine:{latest}")
+    if (latest, d) != (tag, digest):
+        if age_days(pushed) >= cooldown("alpine"):
+            new["ALPINE_IMAGE"] = f"alpine:{latest}@{d}"
+            changes.append(f"Alpine image {tag} → {latest} (pushed {pushed:%Y-%m-%d})")
+        else:
+            log(f"alpine {latest}: pushed {pushed:%Y-%m-%d %H:%M}, inside the cooldown")
+
+    repo, tag, digest = split_image(pins["ZPINIT_IMAGE"])
+    latest, published = zpinit_latest()
+    if vtuple(latest) > vtuple(tag) and age_days(published) >= cooldown("zpinit"):
+        new["ZPINIT_IMAGE"] = f"{repo}:{latest}@{image_digest(f'{repo}:{latest}')}"
+        changes.append(f"zpinit {tag} → {latest} (published {published:%Y-%m-%d})")
+        review |= vtuple(latest)[0] != vtuple(tag)[0]
+
+    cur = pins["PNPM_VERSION"]
+    latest, published, integrity = pnpm_release()
+    if vtuple(latest) > vtuple(cur):
+        if age_days(published) >= cooldown("pnpm"):
+            new["PNPM_VERSION"], new["PNPM_INTEGRITY"] = latest, integrity
+            changes.append(f"pnpm {cur} → {latest} (published {published:%Y-%m-%d})")
+            review |= vtuple(latest)[0] != vtuple(cur)[0]
+        else:
+            log(f"pnpm {latest}: published {published:%Y-%m-%d %H:%M}, inside the cooldown")
+
+    if new != pins:
+        write_pins(new)
+    details, locks = [], {}
+    for v in VERSIONS:
+        old = read_lock(v)
+        found = resolve(v)
+        lock = sorted(found)
+        if lock == old:
+            continue
+        fresh = [e for e in set(lock) - set(old) if age_days(found[e]) < cooldown("packages")]
+        if fresh:
+            log(f"{v}: {', '.join(sorted(fresh))} inside the cooldown; nothing proposed")
+            write_pins(pins)
+            return {}
+        if not image_version(v, lock).startswith(v + "."):
+            raise SystemExit(f"{v}: Alpine now installs {image_version(v, lock)}")
+        locks[v] = lock
+        details.append(f"**{NAME} {v}**\n" + "\n".join(f"- {l}" for l in lock_diff(old, lock)))
+    for v, lock in locks.items():
+        with open(lock_path(v), "w") as f:
+            f.write("\n".join(lock) + "\n")
+    if locks:
+        changes.append("Alpine packages for " + ", ".join(locks))
+    if not changes:
+        return {}
+    title = "Update " + "; ".join(c.split(" (")[0] for c in changes)
+    if len(title) > 100:
+        title = "Update upstream: " + ", ".join(c.split(" ")[0] for c in changes)
+    return {"title": title, "review": review,
+            "body": "\n".join(f"- {c}" for c in changes) + ("\n\n" + "\n\n".join(details) if details else "")}
+
+
+def validate():
+    pins = read_pins()
+    if set(pins) != set(PIN_SHAPES):
+        raise SystemExit(f"pins.env must set exactly {', '.join(PIN_SHAPES)}")
+    for k, shape in PIN_SHAPES.items():
+        if not re.fullmatch(shape, pins[k]):
+            raise SystemExit(f"pins.env: {k}={pins[k]} doesn't look like {shape}")
+    for v in VERSIONS:
+        lock = read_lock(v)
+        if not lock or lock != sorted(set(lock)):
+            raise SystemExit(f"locks/{v}.txt: missing, unsorted or with duplicates")
+        for e in lock:
+            if not re.fullmatch(r"[a-z0-9][a-z0-9._+-]*-\d[^-\s]*-r\d+", e):
+                raise SystemExit(f"locks/{v}.txt: {e} is not a package-version")
+        image_version(v)
+    extra = set(os.listdir(LOCKS)) - {v + ".txt" for v in VERSIONS}
+    if extra:
+        raise SystemExit(f"locks/: no version for {', '.join(sorted(extra))}")
+
+
+def verify_change(base_path):
+    """A pin that changed must be an upgrade that exists upstream as pinned:
+    the image digest is the registry's for that tag, pnpm's integrity is
+    the registry's integrity for that pnpm version."""
+    base, pins = read_pins(base_path), read_pins()
+    if set(base) != set(pins):
+        raise SystemExit("pins.env: pins were added or removed")
+    for k in ("ALPINE_IMAGE", "ZPINIT_IMAGE"):
+        if pins[k] == base[k]:
+            continue
+        repo, tag, digest = split_image(pins[k])
+        brepo, btag, _ = split_image(base[k])
+        if repo != brepo:
+            raise SystemExit(f"{k}: {brepo} → {repo}: another image")
+        if vtuple(tag) < vtuple(btag):
+            raise SystemExit(f"{k}: {btag} → {tag} is a downgrade")
+        if image_digest(f"{repo}:{tag}") != digest:
+            raise SystemExit(f"{k}: {digest} is not {repo}:{tag}")
+        log(f"{k}: {btag} → {tag}: ok")
+    if (pins["PNPM_VERSION"], pins["PNPM_INTEGRITY"]) != (base["PNPM_VERSION"], base["PNPM_INTEGRITY"]):
+        v, bv = pins["PNPM_VERSION"], base["PNPM_VERSION"]
+        if vtuple(v) < vtuple(bv):
+            raise SystemExit(f"pnpm: {bv} → {v} is a downgrade")
+        if pnpm_release(v)[2] != pins["PNPM_INTEGRITY"]:
+            raise SystemExit(f"PNPM_INTEGRITY is not that of pnpm {v} on the registry")
+        log(f"pnpm: {bv} → {v}: ok")
+
+
+def inputs(version):
+    h = hashlib.sha256()
+    for rel in ("Dockerfile", "pins.env", f"locks/{version}.txt"):
+        with open(os.path.join(ROOT, rel), "rb") as f:
+            data = f.read()
+        h.update(f"{rel} {len(data)}\n".encode() + data)
+    return h.hexdigest()
+
+
+def plan():
+    """The versions to release: {version, full, tag, inputs} for each whose
+    inputs differ from its newest tag <full>-<n>'s (the tag's message)."""
+    out = []
+    for v in VERSIONS:
+        full, want = image_version(v), inputs(v)
+        names = subprocess.run(["git", "-C", ROOT, "tag", "-l", f"{full}-*"],
+                               capture_output=True, text=True, check=True).stdout.split()
+        latest, n = None, 0
+        for t in names:
+            m = re.fullmatch(re.escape(full) + r"-(\d+)", t)
+            if m and int(m.group(1)) > n:
+                msg = subprocess.run(["git", "-C", ROOT, "tag", "-l", "--format=%(contents)", t],
+                                     capture_output=True, text=True, check=True).stdout
+                found = re.search(r"^inputs: ([0-9a-f]{64})$", msg, re.M)
+                n, latest = int(m.group(1)), found and found.group(1)
+        if latest == want:
+            log(f"{NAME} {v} ({full}): unchanged since {full}-{n}")
+            continue
+        out.append({"version": v, "full": full, "tag": f"{full}-{n + 1}", "inputs": want})
+        log(f"{NAME} {v}: release {full}-{n + 1}")
+    return out
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd == "check":
+        days = float(args[2]) if len(args) == 3 and args[1] == "--cooldown-days" else None
+        print(json.dumps(check(days), indent=2))
+    elif cmd == "validate":
+        validate()
+    elif cmd == "verify-change" and len(args) == 2:
+        verify_change(args[1])
+    elif cmd == "inputs" and len(args) == 2:
+        print(inputs(args[1]))
+    elif cmd == "plan":
+        print(json.dumps(plan()))
+    elif cmd == "name":
+        print(NAME)
+    elif cmd == "versions":
+        print(json.dumps(VERSIONS))
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
