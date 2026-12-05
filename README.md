@@ -1,11 +1,14 @@
 # docker-node
 
-Node.js images for development, made for zdev: small, with what most
+Node.js images for development with [zdev](https://github.com/0ploy/zdev),
+the Docker-based local development environment: small, with what most
 projects need, and nothing to build yourself.
 
 ```
 ghcr.io/0ploy/node:24
 ```
+
+All tags: [ghcr.io/0ploy/node](https://github.com/orgs/0ploy/packages/container/package/node)
 
 | Tag | Points to |
 |---|---|
@@ -22,7 +25,7 @@ Versions: 24 (LTS) and 26. Architectures: amd64, arm64.
 - bash, git, curl
 - [zpinit](https://github.com/0ploy/zpinit) as the entrypoint
 
-## Use
+## Use with zdev
 
 Without a command the container runs zpinit, which supervises the services in
 `/etc/zpinit/services/`. Mount your project's service files there and you
