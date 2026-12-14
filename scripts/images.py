@@ -12,7 +12,8 @@
                               whose inputs differ from their latest tag's
   versions                    JSON list of all versions
   releases                    JSON list of the issues to open for upstream
-                              release lines newer than VERSIONS
+                              release lines newer than VERSIONS that Alpine
+                              packages
   name                        the image's name in the registry
 
 pins.env holds the images and files every version is built from, locks/
@@ -358,18 +359,23 @@ def check(cooldown_override=None):
 
 
 def releases():
-    """An issue for each upstream release line newer than VERSIONS, with
-    the Alpine branches that package it: [{title, body}]."""
+    """An issue for each upstream release line newer than VERSIONS that an
+    Alpine branch packages: [{title, body, available}], available naming
+    those branches. Until one does, the line can't be added: no issue."""
     lines = new_lines()
     if not lines:
         return []
     branches = [(label, alpine_index(path)) for label, path in alpine_branches()]
     out = []
     for line, newest in lines:
-        rows = "\n".join(f"| Alpine {label} | {alpine_package(line, index) or 'not yet'} |"
-                         for label, index in branches)
-        out.append({"title": f"{LABEL} {line} is released", "body": f"""\
-{LABEL} {line} is released (newest: {newest}); the images have {", ".join(VERSIONS)}. They install {LABEL} from Alpine's packages:
+        packages = [(label, alpine_package(line, index)) for label, index in branches]
+        available = ", ".join(label for label, p in packages if p)
+        if not available:
+            log(f"{LABEL} {line}: released ({newest}), not in Alpine yet")
+            continue
+        rows = "\n".join(f"| Alpine {label} | {p or 'not yet'} |" for label, p in packages)
+        out.append({"title": f"{LABEL} {line} is in Alpine", "available": available, "body": f"""\
+{LABEL} {line} is released and Alpine packages it; the images have {", ".join(VERSIONS)}.
 
 | Branch | Package |
 |---|---|
@@ -377,8 +383,10 @@ def releases():
 
 {ADD_STEPS.format(v=line)}
 
-The Upstream workflow (`scripts/images.py releases`) keeps this issue current while it is open. Close it to leave {LABEL} {line} out: a closed issue stays closed."""})
-        log(f"{LABEL} {line}: released ({newest})")
+The Upstream workflow (`scripts/images.py releases`) keeps this issue current while it is open, and comments when another Alpine branch packages {LABEL} {line}. Close it to leave {LABEL} {line} out: a closed issue stays closed.
+
+<!-- available: {available} -->"""})
+        log(f"{LABEL} {line}: in Alpine {available}")
     return out
 
 
