@@ -1,7 +1,7 @@
 name: Release
 
 # Every change on main (and a daily retry) releases each version whose inputs
-# (Dockerfile, pins.env, its lock) differ from its latest release: built and
+# (Dockerfile, its pins in pins.env, its lock) differ from its latest release: built and
 # tested on both architectures, tagged <version>, <full version> and
 # <full version>-<n> (never moved), with a build provenance attestation and
 # a git tag <full version>-<n> that records the inputs.
