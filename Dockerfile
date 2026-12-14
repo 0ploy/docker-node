@@ -14,11 +14,12 @@ ARG VERIFY=1
 
 RUN --mount=type=bind,source=locks,target=/tmp/locks <<'EOF'
 set -eu
-# Alpine's stable branch has the LTS release as nodejs, the newest as
-# nodejs-current.
+# Alpine's stable branch has the LTS release as nodejs (in main, updated for
+# two years), the newest as nodejs-current. Each version is built on the
+# Alpine series (ALPINE_IMAGE_<version> in pins.env) that has it as nodejs.
 case "$NODE" in
   24) node=nodejs ;;
-  26) node=nodejs-current ;;
+  26) node=nodejs ;;
   *) echo "no package for Node.js $NODE" >&2; exit 1 ;;
 esac
 apk upgrade --no-cache

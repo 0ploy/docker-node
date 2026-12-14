@@ -42,18 +42,21 @@ LOCKS = os.path.join(ROOT, "locks")
 VERSIONS = ["24", "26"]
 NAME = "node"
 # The package whose version names the image (nodejs-24.22.3-r0 → 24.22.3);
-# the Dockerfile installs the same.
-PACKAGES = {"24": "nodejs", "26": "nodejs-current"}
+# the Dockerfile installs the same. Each version has its own Alpine series
+# (ALPINE_IMAGE_<version> in pins.env), chosen so the version is nodejs: in
+# main, which Alpine updates for two years, not only until its next release.
+PACKAGES = {"24": "nodejs", "26": "nodejs"}
 MAIN_PACKAGE = PACKAGES.get
 LABEL = "Node.js"
 # The Alpine repositories (x86_64) a new release line's package comes from:
 # nodejs is in main, nodejs-current in community.
 ALPINE_REPOS = ["main", "community"]
 # What adding a release line takes, for its issue.
-ADD_STEPS = """To add it, the pinned Alpine series must package it (move `ALPINE_IMAGE` in pins.env if only a newer one does), then:
+ADD_STEPS = """To add it:
 
 - [ ] add `"{v}"` to `VERSIONS` in scripts/images.py
-- [ ] map each version to the package that has it (table above), in `PACKAGES` in scripts/images.py and the Dockerfile's `case`
+- [ ] add `ALPINE_IMAGE_{v}` to pins.env: the Alpine series that packages it (table above), as `nodejs` if one does
+- [ ] set its package in `PACKAGES` in scripts/images.py and the Dockerfile's `case`
 - [ ] run `python3 scripts/images.py check` (needs Docker) to write `locks/{v}.txt`
 - [ ] add {v} to the README's versions"""
 
@@ -62,8 +65,10 @@ ADD_STEPS = """To add it, the pinned Alpine series must package it (move `ALPINE
 # build be pulled and gives the other architecture's builder time.
 COOLDOWN_DAYS = {"alpine": 3, "pnpm": 3, "packages": 1, "zpinit": 0}
 
+# Each version's Alpine image, then what all versions share.
+ALPINE_PINS = {v: f"ALPINE_IMAGE_{v}" for v in VERSIONS}
 PIN_SHAPES = {
-    "ALPINE_IMAGE": r"alpine:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
+    **{k: r"alpine:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}" for k in ALPINE_PINS.values()},
     "ZPINIT_IMAGE": r"ghcr\.io/0ploy/zpinit:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
     "PNPM_VERSION": r"\d+\.\d+\.\d+",
     "PNPM_INTEGRITY": r"sha512-[A-Za-z0-9+/]{86}==",
@@ -214,14 +219,20 @@ def apk_records(text):
     return records
 
 
+def alpine_series(ref):
+    """alpine:3.24.4@sha256:... → 3.24"""
+    return ".".join(split_image(ref)[1].split(".")[:2])
+
+
 def alpine_branches():
     """[(label, path)] of the Alpine branches a release line can come from:
     the pinned series, the newest stable one and edge."""
-    series = ".".join(split_image(read_pins()["ALPINE_IMAGE"])[1].split(".")[:2])
+    pins = read_pins()
+    pinned = sorted({alpine_series(pins[k]) for k in ALPINE_PINS.values()}, key=vtuple)
     y = get("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml").decode()
     stable = re.search(r"version: (\d+\.\d+)", y).group(1)
-    out = [(f"{series} (pinned)", f"v{series}")]
-    if stable != series:
+    out = [(f"{series} (pinned)", f"v{series}") for series in pinned]
+    if stable not in pinned:
         out.append((stable, f"v{stable}"))
     return out + [("edge", "edge")]
 
@@ -298,16 +309,16 @@ def check(cooldown_override=None):
     new = dict(pins)
     changes, review = [], False
 
-    repo, tag, digest = split_image(pins["ALPINE_IMAGE"])
-    series = ".".join(tag.split(".")[:2])
-    latest, pushed = alpine_latest(series)
-    d = image_digest(f"alpine:{latest}")
-    if (latest, d) != (tag, digest):
-        if age_days(pushed) >= cooldown("alpine"):
-            new["ALPINE_IMAGE"] = f"alpine:{latest}@{d}"
-            changes.append(f"Alpine image {tag} → {latest} (pushed {pushed:%Y-%m-%d})")
-        else:
-            log(f"alpine {latest}: pushed {pushed:%Y-%m-%d %H:%M}, inside the cooldown")
+    for v, k in ALPINE_PINS.items():
+        repo, tag, digest = split_image(pins[k])
+        latest, pushed = alpine_latest(alpine_series(pins[k]))
+        d = image_digest(f"alpine:{latest}")
+        if (latest, d) != (tag, digest):
+            if age_days(pushed) >= cooldown("alpine"):
+                new[k] = f"alpine:{latest}@{d}"
+                changes.append(f"Alpine image for {v} {tag} → {latest} (pushed {pushed:%Y-%m-%d})")
+            else:
+                log(f"alpine {latest}: pushed {pushed:%Y-%m-%d %H:%M}, inside the cooldown")
 
     repo, tag, digest = split_image(pins["ZPINIT_IMAGE"])
     latest, published = zpinit_latest()
@@ -415,12 +426,16 @@ def verify_change(base_path):
     the image digest is the registry's for that tag, pnpm's integrity is
     the registry's integrity for that pnpm version."""
     base, pins = read_pins(base_path), read_pins()
-    if set(base) != set(pins):
-        raise SystemExit("pins.env: pins were added or removed")
-    for k in ("ALPINE_IMAGE", "ZPINIT_IMAGE"):
-        if pins[k] == base[k]:
+    for k in (*ALPINE_PINS.values(), "ZPINIT_IMAGE"):
+        if pins[k] == base.get(k):
             continue
         repo, tag, digest = split_image(pins[k])
+        if k not in base:
+            # A new version's Alpine image (or one renamed): it must exist as pinned.
+            if image_digest(f"{repo}:{tag}") != digest:
+                raise SystemExit(f"{k}: {digest} is not {repo}:{tag}")
+            log(f"{k}: new, {tag}: ok")
+            continue
         brepo, btag, _ = split_image(base[k])
         if repo != brepo:
             raise SystemExit(f"{k}: {brepo} → {repo}: another image")
@@ -439,10 +454,17 @@ def verify_change(base_path):
 
 
 def inputs(version):
+    """Hash of the Dockerfile, the pins the version is built with (not the
+    other versions' Alpine images) and its lock."""
+    others = {k for v, k in ALPINE_PINS.items() if v != version}
+    pins = "".join(f"{k}={p}\n" for k, p in sorted(read_pins().items()) if k not in others).encode()
     h = hashlib.sha256()
-    for rel in ("Dockerfile", "pins.env", f"locks/{version}.txt"):
-        with open(os.path.join(ROOT, rel), "rb") as f:
-            data = f.read()
+    for rel in ("Dockerfile", "pins", f"locks/{version}.txt"):
+        if rel == "pins":
+            data = pins
+        else:
+            with open(os.path.join(ROOT, rel), "rb") as f:
+                data = f.read()
         h.update(f"{rel} {len(data)}\n".encode() + data)
     return h.hexdigest()
 

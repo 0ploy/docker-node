@@ -8,9 +8,11 @@ set -eu
 version=$1 mode=$2 target=${3:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
 pin() { sed -n "s/^$1=//p" "$root/pins.env"; }
+alpine=$(pin "ALPINE_IMAGE_$version")
+[ -n "$alpine" ] || { echo "pins.env: no ALPINE_IMAGE_$version" >&2; exit 1; }
 
 set -- --build-arg NODE="$version" \
-  --build-arg ALPINE_IMAGE="$(pin ALPINE_IMAGE)" \
+  --build-arg ALPINE_IMAGE="$alpine" \
   --build-arg ZPINIT_IMAGE="$(pin ZPINIT_IMAGE)" \
   --build-arg PNPM_VERSION="$(pin PNPM_VERSION)" \
   --build-arg PNPM_INTEGRITY="$(pin PNPM_INTEGRITY)" \
