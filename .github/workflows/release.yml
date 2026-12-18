@@ -4,7 +4,8 @@ name: Release
 # (Dockerfile, its pins in pins.env, its lock) differ from its latest release: built and
 # tested on both architectures, tagged <version>, <full version> and
 # <full version>-<n> (never moved), with a build provenance attestation and
-# a git tag <full version>-<n> that records the inputs.
+# a git tag <full version>-<n> that records the inputs. latest follows the
+# newest version.
 
 on:
   push:
@@ -112,3 +113,40 @@ jobs:
             -f message="$(printf '%s\n\ninputs: %s\nimage: %s\n' "$TAG" "$INPUTS" "$IMAGE")" --jq .sha)
           gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$sha" >/dev/null
           echo "$TAG: $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+
+  latest:
+    # The newest version's image, also tagged latest: checked on every run,
+    # so latest follows that version's releases and moves on when a newer
+    # version is added.
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.publish.result != 'failure' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Point latest at the newest version
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/$(python3 scripts/images.py name)"
+          newest=$(python3 scripts/images.py versions | jq -r 'sort_by(split(".") | map(tonumber)) | last')
+          want=$(docker buildx imagetools inspect --raw "$image:$newest" 2>/dev/null) ||
+            { echo "no $image:$newest yet"; exit 0; }
+          have=$(docker buildx imagetools inspect --raw "$image:latest" 2>/dev/null) || have=
+          if [ "$have" = "$want" ]; then
+            echo "latest is $newest already"
+          else
+            docker buildx imagetools create -t "$image:latest" "$image:$newest"
+            echo "latest → $newest" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

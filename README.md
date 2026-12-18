@@ -15,6 +15,7 @@ All tags: [ghcr.io/0ploy/node](https://github.com/orgs/0ploy/packages/container/
 | `24` | the newest build of Node.js 24 |
 | `24.22.3` | the newest build of Node.js 24.22.3 |
 | `24.22.3-1` | one build; never changes |
+| `latest` | the newest build of the newest version |
 
 Versions: 24 and 26 (both LTS). Architectures: amd64, arm64.
 
