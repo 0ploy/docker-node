@@ -1,7 +1,9 @@
 name: CI
 
-# Every pull request builds and tests every version. "ci-ok" is the check the
-# main branch requires.
+# Every pull request builds and tests every version, if it changes what the
+# images are built or tested from; one that doesn't (other workflows, docs,
+# the upstream scripts) only gets validate. "ci-ok" is the check the main
+# branch requires.
 
 on:
   pull_request:
@@ -19,6 +21,7 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       versions: ${{ steps.versions.outputs.versions }}
+      build: ${{ steps.changes.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,9 +40,23 @@ jobs:
           fi
       - id: versions
         run: echo "versions=$(python3 scripts/images.py versions)" >> "$GITHUB_OUTPUT"
+      - id: changes
+        name: Does it change the images?
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # What the images are built and tested from. release.yml releases
+          # on a part of it: the Dockerfile, pins.env and the locks.
+          build=true
+          if [ -n "$BASE" ] && ! git diff --name-only "$BASE" HEAD |
+              grep -qE '^(Dockerfile|\.dockerignore|pins\.env|locks/|scripts/(build|test)\.sh|\.github/workflows/build\.yml)'; then
+            build=false
+          fi
+          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: validate
+    if: needs.validate.outputs.build == 'true'
     uses: ./.github/workflows/build.yml
     with:
       versions: ${{ needs.validate.outputs.versions }}
@@ -50,6 +67,10 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed
+        env:
+          VALIDATE: ${{ needs.validate.result }}
+          BUILD: ${{ needs.build.result }}
+          WANTED: ${{ needs.validate.outputs.build }}
         run: |
-          test "${{ needs.validate.result }}" = success
-          test "${{ needs.build.result }}" = success
+          test "$VALIDATE" = success
+          test "$BUILD" = success || { test "$WANTED" = false && test "$BUILD" = skipped; }
