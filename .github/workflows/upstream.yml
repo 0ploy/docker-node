@@ -1,8 +1,9 @@
 name: Upstream
 
 # Looks for upstream updates (Alpine image and packages, pnpm, zpinit)
-# and proposes them as one pull request. The app's key is an environment
-# secret that only main can use.
+# and proposes them as one pull request. Opens an issue once Alpine packages
+# a new Node.js release line: adding one needs a decision, not just a pin.
+# The app's key is an environment secret that only main can use.
 
 on:
   schedule:
@@ -54,3 +55,10 @@ jobs:
           git config user.name "${SLUG}[bot]"
           git config user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
           scripts/propose.sh proposal.json
+
+      - name: Announce new release lines
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          python3 scripts/images.py releases > releases.json
+          scripts/announce.sh releases.json

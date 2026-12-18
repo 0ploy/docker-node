@@ -13,10 +13,11 @@ All tags: [ghcr.io/0ploy/node](https://github.com/orgs/0ploy/packages/container/
 | Tag | Points to |
 |---|---|
 | `26` | the newest build of Node.js 26 |
-| `26.13.1` | the newest build of Node.js 26.13.1 |
-| `26.13.1-1` | one build; never changes |
+| `26.15.0` | the newest build of Node.js 26.15.0 |
+| `26.15.0-1` | one build; never changes |
+| `latest` | the newest build of the newest version |
 
-Versions: 24 (LTS) and 26. Architectures: amd64, arm64.
+Versions: 24 and 26 (both LTS). Architectures: amd64, arm64.
 
 ## What's inside
 

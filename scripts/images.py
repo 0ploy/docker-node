@@ -11,6 +11,9 @@
   plan                        JSON list of the versions to release: those
                               whose inputs differ from their latest tag's
   versions                    JSON list of all versions
+  releases                    JSON list of the issues to open for upstream
+                              release lines newer than VERSIONS that Alpine
+                              packages
   name                        the image's name in the registry
 
 pins.env holds the images and files every version is built from, locks/
@@ -21,11 +24,13 @@ reaches the images only through a pull request that changes the lock.
 """
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -37,17 +42,38 @@ LOCKS = os.path.join(ROOT, "locks")
 VERSIONS = ["24", "26"]
 NAME = "node"
 # The package whose version names the image (nodejs-24.22.3-r0 → 24.22.3);
-# the Dockerfile installs the same.
-PACKAGES = {"24": "nodejs", "26": "nodejs-current"}
+# the Dockerfile installs the same. Each version has its own Alpine series
+# (ALPINE_IMAGE_<version> in pins.env), chosen so the version is nodejs: in
+# main, which Alpine updates for two years, not only until its next release.
+PACKAGES = {"24": "nodejs", "26": "nodejs"}
 MAIN_PACKAGE = PACKAGES.get
+LABEL = "Node.js"
+# The Alpine repositories (x86_64) a new release line's package comes from:
+# nodejs is in main, nodejs-current in community.
+ALPINE_REPOS = ["main", "community"]
+# What adding a release line takes, for its issue.
+ADD_STEPS = """To add it:
 
-# Days a release must be public before it is proposed. Alpine's packages are
-# built and signed by Alpine from its reviewed aports; one day lets a broken
-# build be pulled and gives the other architecture's builder time.
-COOLDOWN_DAYS = {"alpine": 3, "pnpm": 3, "packages": 1, "zpinit": 0}
+- [ ] add `"{v}"` to `VERSIONS` in scripts/images.py
+- [ ] add `ALPINE_IMAGE_{v}` to pins.env: the Alpine series that packages it (table above), as `nodejs` if one does
+- [ ] set its package in `PACKAGES` in scripts/images.py and the Dockerfile's `case`
+- [ ] run `python3 scripts/images.py check` (needs Docker) to write `locks/{v}.txt`
+- [ ] add {v} to the README's versions"""
 
+# Days a release must be public before it is proposed. Not for Alpine's
+# packages: Alpine keeps only the newest build of each, so once a newer one
+# is out the lock's can't be installed, and waiting would only keep the
+# builds broken. A package build is proposed once Alpine has it for every
+# architecture the images are built for, so the lock fits both builders.
+COOLDOWN_DAYS = {"alpine": 3, "pnpm": 3, "zpinit": 0}
+# Those architectures, and the repositories the images install from.
+ARCHES = ["x86_64", "aarch64"]
+LOCK_REPOS = ["main", "community"]
+
+# Each version's Alpine image, then what all versions share.
+ALPINE_PINS = {v: f"ALPINE_IMAGE_{v}" for v in VERSIONS}
 PIN_SHAPES = {
-    "ALPINE_IMAGE": r"alpine:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
+    **{k: r"alpine:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}" for k in ALPINE_PINS.values()},
     "ZPINIT_IMAGE": r"ghcr\.io/0ploy/zpinit:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
     "PNPM_VERSION": r"\d+\.\d+\.\d+",
     "PNPM_INTEGRITY": r"sha512-[A-Za-z0-9+/]{86}==",
@@ -165,6 +191,78 @@ def pnpm_release(version="latest"):
     return v, parse_time(meta["time"][v]), meta["versions"][v]["dist"]["integrity"]
 
 
+def new_lines():
+    """[(major, newest release)] of Node.js's even majors (the ones that
+    become LTS) newer than the newest in VERSIONS that have a release, from
+    nodejs.org."""
+    newest = max(int(v) for v in VERSIONS)
+    found = {}
+    for r in json.loads(get("https://nodejs.org/dist/index.json")):
+        m = re.fullmatch(r"v((\d+)\.\d+\.\d+)", r["version"])
+        if m and int(m.group(2)) > newest and int(m.group(2)) % 2 == 0:
+            major, v = m.group(2), m.group(1)
+            if major not in found or vtuple(v) > vtuple(found[major]):
+                found[major] = v
+    return sorted(found.items(), key=lambda f: int(f[0]))
+
+
+def alpine_package(line, index):
+    """The package-version in an Alpine index that installs the major, or None."""
+    for p in ("nodejs", "nodejs-current"):
+        if index.get(p, "").split(".")[0] == line:
+            return f"{p}-{index[p]}"
+    return None
+
+
+def apk_records(text):
+    """The records of an APKINDEX or /lib/apk/db/installed: [{field: value}]."""
+    records = []
+    for block in text.split("\n\n"):
+        f = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
+        if "P" in f:
+            records.append(f)
+    return records
+
+
+def alpine_series(ref):
+    """alpine:3.24.4@sha256:... → 3.24"""
+    return ".".join(split_image(ref)[1].split(".")[:2])
+
+
+def alpine_branches():
+    """[(label, path)] of the Alpine branches a release line can come from:
+    the pinned series, the newest stable one and edge."""
+    pins = read_pins()
+    pinned = sorted({alpine_series(pins[k]) for k in ALPINE_PINS.values()}, key=vtuple)
+    y = get("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml").decode()
+    stable = re.search(r"version: (\d+\.\d+)", y).group(1)
+    out = [(f"{series} (pinned)", f"v{series}") for series in pinned]
+    if stable not in pinned:
+        out.append((stable, f"v{stable}"))
+    return out + [("edge", "edge")]
+
+
+_INDEXES = {}
+
+
+def alpine_index(path, repos, arch="x86_64"):
+    """{package: version} of repositories of an Alpine branch."""
+    key = (path, tuple(repos), arch)
+    if key not in _INDEXES:
+        _INDEXES[key] = _alpine_index(path, repos, arch)
+    return _INDEXES[key]
+
+
+def _alpine_index(path, repos, arch):
+    pkgs = {}
+    for repo in repos:
+        data = get(f"https://dl-cdn.alpinelinux.org/alpine/{path}/{repo}/{arch}/APKINDEX.tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+            text = t.extractfile("APKINDEX").read().decode()
+        pkgs.update((f["P"], f["V"]) for f in apk_records(text))
+    return pkgs
+
+
 # locks
 
 def lock_path(version):
@@ -187,17 +285,28 @@ def resolve(version):
     db = subprocess.run(["docker", "run", "--rm", "--entrypoint", "cat", tag, "/lib/apk/db/installed"],
                         capture_output=True, text=True, check=True).stdout
     subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
-    found = {}
-    for block in db.split("\n\n"):
-        f = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
-        if "P" in f:
-            found[f"{f['P']}-{f['V']}"] = datetime.datetime.fromtimestamp(int(f["t"]), datetime.timezone.utc)
-    return found
+    return {f"{f['P']}-{f['V']}": datetime.datetime.fromtimestamp(int(f["t"]), datetime.timezone.utc)
+            for f in apk_records(db)}
 
 
 def package_name(entry):
     """libcurl-8.23.0-r0 → libcurl"""
     return re.sub(r"-\d[^-]*-r\d+$", "", entry)
+
+
+def not_on_every_arch(entries, series):
+    """The package-versions among entries that Alpine's index of the series
+    doesn't have for one of ARCHES, with that architecture. A lock fits both
+    builders only if this is empty for all of it: an entry the lock keeps can
+    be gone on the other architecture as well as a new one be missing there."""
+    missing = []
+    for arch in ARCHES:
+        index = alpine_index(f"v{series}", LOCK_REPOS, arch)
+        for e in entries:
+            name = package_name(e)
+            if index.get(name) != e[len(name) + 1:]:
+                missing.append(f"{e} ({arch})")
+    return sorted(missing)
 
 
 def image_version(version, lock=None):
@@ -230,16 +339,16 @@ def check(cooldown_override=None):
     new = dict(pins)
     changes, review = [], False
 
-    repo, tag, digest = split_image(pins["ALPINE_IMAGE"])
-    series = ".".join(tag.split(".")[:2])
-    latest, pushed = alpine_latest(series)
-    d = image_digest(f"alpine:{latest}")
-    if (latest, d) != (tag, digest):
-        if age_days(pushed) >= cooldown("alpine"):
-            new["ALPINE_IMAGE"] = f"alpine:{latest}@{d}"
-            changes.append(f"Alpine image {tag} → {latest} (pushed {pushed:%Y-%m-%d})")
-        else:
-            log(f"alpine {latest}: pushed {pushed:%Y-%m-%d %H:%M}, inside the cooldown")
+    for v, k in ALPINE_PINS.items():
+        repo, tag, digest = split_image(pins[k])
+        latest, pushed = alpine_latest(alpine_series(pins[k]))
+        d = image_digest(f"alpine:{latest}")
+        if (latest, d) != (tag, digest):
+            if age_days(pushed) >= cooldown("alpine"):
+                new[k] = f"alpine:{latest}@{d}"
+                changes.append(f"Alpine image for {v} {tag} → {latest} (pushed {pushed:%Y-%m-%d})")
+            else:
+                log(f"alpine {latest}: pushed {pushed:%Y-%m-%d %H:%M}, inside the cooldown")
 
     repo, tag, digest = split_image(pins["ZPINIT_IMAGE"])
     latest, published = zpinit_latest()
@@ -267,9 +376,9 @@ def check(cooldown_override=None):
         lock = sorted(found)
         if lock == old:
             continue
-        fresh = [e for e in set(lock) - set(old) if age_days(found[e]) < cooldown("packages")]
-        if fresh:
-            log(f"{v}: {', '.join(sorted(fresh))} inside the cooldown; nothing proposed")
+        lagging = not_on_every_arch(lock, alpine_series(new[ALPINE_PINS[v]]))
+        if lagging:
+            log(f"{v}: {', '.join(lagging)} not in Alpine for every architecture (one builder is behind); nothing proposed")
             write_pins(pins)
             return {}
         if not image_version(v, lock).startswith(v + "."):
@@ -288,6 +397,38 @@ def check(cooldown_override=None):
         title = "Update upstream: " + ", ".join(c.split(" ")[0] for c in changes)
     return {"title": title, "review": review,
             "body": "\n".join(f"- {c}" for c in changes) + ("\n\n" + "\n\n".join(details) if details else "")}
+
+
+def releases():
+    """An issue for each upstream release line newer than VERSIONS that an
+    Alpine branch packages: [{title, body, available}], available naming
+    those branches. Until one does, the line can't be added: no issue."""
+    lines = new_lines()
+    if not lines:
+        return []
+    branches = [(label, alpine_index(path, ALPINE_REPOS)) for label, path in alpine_branches()]
+    out = []
+    for line, newest in lines:
+        packages = [(label, alpine_package(line, index)) for label, index in branches]
+        available = ", ".join(label for label, p in packages if p)
+        if not available:
+            log(f"{LABEL} {line}: released ({newest}), not in Alpine yet")
+            continue
+        rows = "\n".join(f"| Alpine {label} | {p or 'not yet'} |" for label, p in packages)
+        out.append({"title": f"{LABEL} {line} is in Alpine", "available": available, "body": f"""\
+{LABEL} {line} is released and Alpine packages it; the images have {", ".join(VERSIONS)}.
+
+| Branch | Package |
+|---|---|
+{rows}
+
+{ADD_STEPS.format(v=line)}
+
+The Upstream workflow (`scripts/images.py releases`) keeps this issue current while it is open, and comments when another Alpine branch packages {LABEL} {line}. Close it to leave {LABEL} {line} out: a closed issue stays closed.
+
+<!-- available: {available} -->"""})
+        log(f"{LABEL} {line}: in Alpine {available}")
+    return out
 
 
 def validate():
@@ -329,12 +470,16 @@ def verify_change(base_path):
     the image digest is the registry's for that tag, pnpm's integrity is
     the registry's integrity for that pnpm version."""
     base, pins = read_pins(base_path), read_pins()
-    if set(base) != set(pins):
-        raise SystemExit("pins.env: pins were added or removed")
-    for k in ("ALPINE_IMAGE", "ZPINIT_IMAGE"):
-        if pins[k] == base[k]:
+    for k in (*ALPINE_PINS.values(), "ZPINIT_IMAGE"):
+        if pins[k] == base.get(k):
             continue
         repo, tag, digest = split_image(pins[k])
+        if k not in base:
+            # A new version's Alpine image (or one renamed): it must exist as pinned.
+            if image_digest(f"{repo}:{tag}") != digest:
+                raise SystemExit(f"{k}: {digest} is not {repo}:{tag}")
+            log(f"{k}: new, {tag}: ok")
+            continue
         brepo, btag, _ = split_image(base[k])
         if repo != brepo:
             raise SystemExit(f"{k}: {brepo} → {repo}: another image")
@@ -353,10 +498,17 @@ def verify_change(base_path):
 
 
 def inputs(version):
+    """Hash of the Dockerfile, the pins the version is built with (not the
+    other versions' Alpine images) and its lock."""
+    others = {k for v, k in ALPINE_PINS.items() if v != version}
+    pins = "".join(f"{k}={p}\n" for k, p in sorted(read_pins().items()) if k not in others).encode()
     h = hashlib.sha256()
-    for rel in ("Dockerfile", "pins.env", f"locks/{version}.txt"):
-        with open(os.path.join(ROOT, rel), "rb") as f:
-            data = f.read()
+    for rel in ("Dockerfile", "pins", f"locks/{version}.txt"):
+        if rel == "pins":
+            data = pins
+        else:
+            with open(os.path.join(ROOT, rel), "rb") as f:
+                data = f.read()
         h.update(f"{rel} {len(data)}\n".encode() + data)
     return h.hexdigest()
 
@@ -403,6 +555,8 @@ def main():
         print(NAME)
     elif cmd == "versions":
         print(json.dumps(VERSIONS))
+    elif cmd == "releases":
+        print(json.dumps(releases(), indent=2))
     else:
         raise SystemExit(__doc__)
 
