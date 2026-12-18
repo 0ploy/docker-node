@@ -60,10 +60,15 @@ ADD_STEPS = """To add it:
 - [ ] run `python3 scripts/images.py check` (needs Docker) to write `locks/{v}.txt`
 - [ ] add {v} to the README's versions"""
 
-# Days a release must be public before it is proposed. Alpine's packages are
-# built and signed by Alpine from its reviewed aports; one day lets a broken
-# build be pulled and gives the other architecture's builder time.
-COOLDOWN_DAYS = {"alpine": 3, "pnpm": 3, "packages": 1, "zpinit": 0}
+# Days a release must be public before it is proposed. Not for Alpine's
+# packages: Alpine keeps only the newest build of each, so once a newer one
+# is out the lock's can't be installed, and waiting would only keep the
+# builds broken. A package build is proposed once Alpine has it for every
+# architecture the images are built for, so the lock fits both builders.
+COOLDOWN_DAYS = {"alpine": 3, "pnpm": 3, "zpinit": 0}
+# Those architectures, and the repositories the images install from.
+ARCHES = ["x86_64", "aarch64"]
+LOCK_REPOS = ["main", "community"]
 
 # Each version's Alpine image, then what all versions share.
 ALPINE_PINS = {v: f"ALPINE_IMAGE_{v}" for v in VERSIONS}
@@ -237,11 +242,21 @@ def alpine_branches():
     return out + [("edge", "edge")]
 
 
-def alpine_index(path):
-    """{package: version} of an Alpine branch's ALPINE_REPOS."""
+_INDEXES = {}
+
+
+def alpine_index(path, repos, arch="x86_64"):
+    """{package: version} of repositories of an Alpine branch."""
+    key = (path, tuple(repos), arch)
+    if key not in _INDEXES:
+        _INDEXES[key] = _alpine_index(path, repos, arch)
+    return _INDEXES[key]
+
+
+def _alpine_index(path, repos, arch):
     pkgs = {}
-    for repo in ALPINE_REPOS:
-        data = get(f"https://dl-cdn.alpinelinux.org/alpine/{path}/{repo}/x86_64/APKINDEX.tar.gz")
+    for repo in repos:
+        data = get(f"https://dl-cdn.alpinelinux.org/alpine/{path}/{repo}/{arch}/APKINDEX.tar.gz")
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
             text = t.extractfile("APKINDEX").read().decode()
         pkgs.update((f["P"], f["V"]) for f in apk_records(text))
@@ -277,6 +292,21 @@ def resolve(version):
 def package_name(entry):
     """libcurl-8.23.0-r0 → libcurl"""
     return re.sub(r"-\d[^-]*-r\d+$", "", entry)
+
+
+def not_on_every_arch(entries, series):
+    """The package-versions among entries that Alpine's index of the series
+    doesn't have for one of ARCHES, with that architecture. A lock fits both
+    builders only if this is empty for all of it: an entry the lock keeps can
+    be gone on the other architecture as well as a new one be missing there."""
+    missing = []
+    for arch in ARCHES:
+        index = alpine_index(f"v{series}", LOCK_REPOS, arch)
+        for e in entries:
+            name = package_name(e)
+            if index.get(name) != e[len(name) + 1:]:
+                missing.append(f"{e} ({arch})")
+    return sorted(missing)
 
 
 def image_version(version, lock=None):
@@ -346,9 +376,9 @@ def check(cooldown_override=None):
         lock = sorted(found)
         if lock == old:
             continue
-        fresh = [e for e in set(lock) - set(old) if age_days(found[e]) < cooldown("packages")]
-        if fresh:
-            log(f"{v}: {', '.join(sorted(fresh))} inside the cooldown; nothing proposed")
+        lagging = not_on_every_arch(lock, alpine_series(new[ALPINE_PINS[v]]))
+        if lagging:
+            log(f"{v}: {', '.join(lagging)} not in Alpine for every architecture (one builder is behind); nothing proposed")
             write_pins(pins)
             return {}
         if not image_version(v, lock).startswith(v + "."):
@@ -376,7 +406,7 @@ def releases():
     lines = new_lines()
     if not lines:
         return []
-    branches = [(label, alpine_index(path)) for label, path in alpine_branches()]
+    branches = [(label, alpine_index(path, ALPINE_REPOS)) for label, path in alpine_branches()]
     out = []
     for line, newest in lines:
         packages = [(label, alpine_package(line, index)) for label, index in branches]
@@ -416,9 +446,23 @@ def validate():
             if not re.fullmatch(r"[a-z0-9][a-z0-9._+-]*-\d[^-\s]*-r\d+", e):
                 raise SystemExit(f"locks/{v}.txt: {e} is not a package-version")
         image_version(v)
+    readme_examples()
     extra = set(os.listdir(LOCKS)) - {v + ".txt" for v in VERSIONS}
     if extra:
         raise SystemExit(f"locks/: no version for {', '.join(sorted(extra))}")
+
+
+def readme_examples():
+    """The README's examples (image references and the tag table) show the
+    newest version, so adding a version means updating them."""
+    latest = VERSIONS[-1]
+    with open(os.path.join(ROOT, "README.md")) as f:
+        text = f.read()
+    tags = re.findall(r"ghcr\.io/0ploy/" + NAME + r":([0-9][^\s`]*)", text)
+    tags += re.findall(r"^\| `([0-9][^`]*)` \|", text, re.M)
+    stale = sorted({t for t in tags if t != latest and not t.startswith(latest + ".")})
+    if stale:
+        raise SystemExit(f"README.md: examples use {', '.join(stale)}; show {latest}, the newest version")
 
 
 def verify_change(base_path):
