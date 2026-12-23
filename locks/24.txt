@@ -3,7 +3,7 @@ alpine-baselayout-3.7.2-r1
 alpine-baselayout-data-3.7.2-r1
 alpine-keys-2.6-r0
 alpine-release-3.24.4-r0
-apk-tools-3.0.14-r0
+apk-tools-3.0.15-r0
 bash-5.3.9-r1
 brotli-libs-1.2.1-r0
 busybox-1.37.0-r35
@@ -16,7 +16,7 @@ git-2.54.1-r0
 git-init-template-2.54.1-r0
 icu-data-full-78.1-r0
 icu-libs-78.1-r0
-libapk-3.0.14-r0
+libapk-3.0.15-r0
 libcrypto3-3.5.10-r0
 libcurl-8.23.0-r0
 libexpat-2.11.0-r0
