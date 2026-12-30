@@ -30,8 +30,8 @@ libssl3-3.5.10-r0
 libstdc++-15.2.0-r9
 libunistring-1.4.2-r0
 llhttp-9.4.4-r0
-musl-1.2.6-r7
-musl-utils-1.2.6-r7
+musl-1.2.6-r9
+musl-utils-1.2.6-r9
 ncurses-terminfo-base-6.6_p20261114-r0
 nghttp2-libs-1.71.0-r0
 nodejs-26.15.1-r0
